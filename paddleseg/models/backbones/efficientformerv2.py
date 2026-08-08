@@ -789,7 +789,7 @@ def meta_blocks(dim,
 
 
 @manager.BACKBONES.add_component
-class Efficientformerv2_s0(EfficientFormer):
+class EfficientFormerv2_s0(EfficientFormer):
     def __init__(self, **kwargs):
         super().__init__(
             layers=EfficientFormer_depth['S0'],
