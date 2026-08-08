@@ -37,6 +37,10 @@ def export(args, model=None, save_dir=None, use_ema=False):
             state_dict = paddle.load(args.model_path)
             model.set_dict(state_dict)
             logger.info('Loaded trained params successfully.')
+        # develop converts SyncBatchNorm only on the model-passed-in (PaddleX)
+        # path; the CLI path exported it verbatim, and sync_batch_norm_ has no
+        # ONNX mapping. Inference semantics are identical, so convert here too.
+        utils.convert_bn(model)
         if args.output_op != 'none':
             model = WrappedModel(model, args.output_op)
         use_fd_inference = False

@@ -28,6 +28,23 @@ from paddleseg.utils.download import download_file_and_uncompress
 from paddleseg.models.layers.layer_libs import NaiveSyncBatchNorm
 
 
+def convert_bn(model):
+    # Backported from develop (#3866): SyncBatchNorm only exists for
+    # multi-device training and cannot be exported — paddle2onnx has no mapper
+    # for sync_batch_norm_, so a model exported with it (pidnet) converts to
+    # nothing. At inference both ops compute identically from the running
+    # statistics, so the swap is behavior-preserving.
+    import paddle.nn as nn
+    for n, m in model.named_children():
+        if isinstance(m, nn.SyncBatchNorm):
+            bn = nn.BatchNorm2D(m._num_features, m._momentum, m._epsilon,
+                                m._weight_attr, m._bias_attr)
+            bn.set_dict(m.state_dict())
+            setattr(model, n, bn)
+        else:
+            convert_bn(m)
+
+
 def set_seed(seed=None):
     if seed is not None:
         paddle.seed(seed)
