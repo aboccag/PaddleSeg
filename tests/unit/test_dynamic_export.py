@@ -1,0 +1,217 @@
+"""
+Models whose code read a run-time size as a Python number export with a dynamic
+batch size, height and width, and the exported graph gives the dygraph output.
+
+    python -m pytest tests/unit
+"""
+
+import os
+import sys
+
+import cv2
+import numpy as np
+import paddle
+import pytest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
+sys.path[:0] = [ROOT, os.path.join(ROOT, 'tools/model')]
+
+from paddleseg.models import gscnn, layers
+from paddleseg.models.backbones import hrformer, resnet_vd, swin_transformer
+from paddleseg.models.dmnet import DCM
+from paddleseg.models.ginet import GINet
+from paddleseg.models.layers import ms_deformable_attention as msda
+from paddleseg.models.maskformer import MaskFormer
+from paddleseg.models.rtformer import RTFormer
+
+
+def run_exported(layer, path, inputs, shape):
+    """Export `layer` for `shape`, load it in Paddle Inference, run it on every input."""
+    layer.eval()
+    net = paddle.jit.to_static(
+        layer,
+        input_spec=[paddle.static.InputSpec(
+            shape=shape, dtype='float32')],
+        full_graph=True)
+    prefix = os.path.join(str(path), 'model')
+    paddle.jit.save(net, prefix)
+    graph = [prefix + s for s in ('.json', '.pdmodel')
+             if os.path.exists(prefix + s)][0]
+    config = paddle.inference.Config(graph, prefix + '.pdiparams')
+    config.disable_gpu()
+    config.disable_mkldnn()
+    config.switch_ir_optim(False)
+    config.delete_pass('inplace_pass')
+    predictor = paddle.inference.create_predictor(config)
+    outputs = []
+    for x in inputs:
+        predictor.get_input_handle(predictor.get_input_names()[0]).copy_from_cpu(
+            x)
+        predictor.run()
+        outputs.append(
+            predictor.get_output_handle(predictor.get_output_names()[0])
+            .copy_to_cpu())
+    return outputs
+
+
+class First(paddle.nn.Layer):
+    """The first output of a model that returns a list."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, x):
+        out = self.model(x)
+        return out[0] if isinstance(out, (list, tuple)) else out
+
+
+def swin_micro():
+    # window 7 on sides that are not its multiples: every padding is used
+    return swin_transformer.SwinTransformer(
+        embed_dim=24, depths=[2, 2, 2, 2], num_heads=[2, 2, 2, 2])
+
+
+def build(name):
+    if name == 'swin':
+        return swin_micro()
+    if name == 'maskformer':
+        return MaskFormer(
+            5, swin_transformer.SwinTransformer_tiny_patch4_window7_224_maskformer())
+    if name == 'hrformer':
+        return hrformer.HRFormer_small()
+    if name == 'rtformer':
+        return RTFormer(
+            5,
+            layer_nums=[1, 1, 1, 1, 1],
+            base_channels=16,
+            cross_size=4,
+            num_heads=2)
+    if name == 'dcm':
+        return paddle.nn.Sequential(DCM(3, True, 3, 8), DCM(2, True, 8, 8))
+    if name == 'gscnn':
+        return gscnn.GSCNN(5, resnet_vd.ResNet50_vd(output_stride=8))
+    if name == 'ginet':
+        return GINet(5, resnet_vd.ResNet50_vd(output_stride=8))
+
+
+@pytest.mark.parametrize('name', [
+    'swin', 'maskformer', 'hrformer', 'rtformer', 'dcm', 'gscnn', 'ginet'
+])
+def test_exported_graph_gives_the_dygraph_output(name, tmp_path):
+    paddle.seed(0)
+    rng = np.random.RandomState(0)
+    net = First(build(name))
+    net.eval()
+    sizes = [(1, 64, 96), (2, 96, 64), (1, 128, 160)]
+    if name in ('swin', 'maskformer'):
+        sizes.append((1, 101, 75))
+    inputs = [rng.rand(b, 3, h, w).astype('float32') for b, h, w in sizes]
+    with paddle.no_grad():
+        expected = [net(paddle.to_tensor(x)).numpy() for x in inputs]
+    # a model that has not run yet, as in tools/export.py
+    fresh = First(build(name))
+    fresh.set_state_dict(net.state_dict())
+    outputs = run_exported(fresh, tmp_path, inputs, [None, 3, None, None])
+    for out, exp in zip(outputs, expected):
+        assert out.shape == exp.shape
+        np.testing.assert_allclose(
+            out, exp, rtol=0, atol=2e-5 * max(1., np.abs(exp).max()))
+
+
+@pytest.mark.parametrize('mode', ['avg', 'max'])
+@pytest.mark.parametrize('bins', [1, 3, 5, 12])
+def test_adaptive_pool(mode, bins, tmp_path):
+    pool = layers.AdaptivePool2D(bins, mode)
+    rng = np.random.RandomState(0)
+    # larger than, equal to and smaller than the number of bins
+    inputs = [
+        rng.randn(2, 4, h, w).astype('float32')
+        for h, w in [(17, 29), (bins, 2 * bins), (24, 7)]
+    ]
+    reference = getattr(paddle.nn.functional, 'adaptive_%s_pool2d' % mode)
+    expected = [reference(paddle.to_tensor(x), bins).numpy() for x in inputs]
+    for x, exp in zip(inputs, expected):
+        np.testing.assert_array_equal(pool(paddle.to_tensor(x)).numpy(), exp)
+    outputs = run_exported(pool, tmp_path, inputs, [None, 4, None, None])
+    for out, exp in zip(outputs, expected):
+        np.testing.assert_allclose(out, exp, rtol=0, atol=1e-6)
+
+
+def test_maskformer_returns_every_image_of_a_batch():
+    paddle.seed(0)
+    net = MaskFormer(
+            5, swin_transformer.SwinTransformer_tiny_patch4_window7_224_maskformer())
+    net.eval()
+    x = paddle.rand([2, 3, 64, 96])
+    with paddle.no_grad():
+        both = net(x)[0].numpy()
+        single = [net(x[i:i + 1])[0].numpy() for i in range(2)]
+    assert both.shape == (2, 5, 64, 96)
+    np.testing.assert_allclose(both, np.concatenate(single), atol=1e-5)
+
+
+def test_canny_edges_are_those_of_cv2():
+    rng = np.random.RandomState(0)
+    noise = rng.randint(0, 256, (90, 120, 3)).astype('uint8')
+    images = [
+        noise, cv2.GaussianBlur(noise, (0, 0), 2) * 3,
+        cv2.GaussianBlur(noise, (0, 0), 5) * 5, np.zeros_like(noise),
+        cv2.circle(np.zeros_like(noise), (60, 45), 30, (255, 40, 90), 2)
+    ]
+    for im in images:
+        x = paddle.to_tensor(im.transpose(2, 0, 1)[None].astype('int32'))
+        np.testing.assert_array_equal(
+            gscnn.canny_edges(x, 10, 100).numpy()[0, 0] * 255, cv2.Canny(im, 10, 100))
+
+
+def naive_ms_deform_attn(value, shapes, starts, locations, weights):
+    """The formula of the CUDA kernel, one sample at a time."""
+    n, _, heads, c = value.shape
+    _, queries, _, levels, points, _ = locations.shape
+    out = np.zeros((n, queries, heads, c))
+    for b, q, m, l, p in np.ndindex(n, queries, heads, levels, points):
+        h, w = shapes[l]
+        x = locations[b, q, m, l, p, 0] * w - 0.5
+        y = locations[b, q, m, l, p, 1] * h - 0.5
+        if not (-1 < x < w and -1 < y < h):
+            continue
+        x0, y0 = int(np.floor(x)), int(np.floor(y))
+        for yi, xi in ((y0, x0), (y0, x0 + 1), (y0 + 1, x0), (y0 + 1, x0 + 1)):
+            if 0 <= yi < h and 0 <= xi < w:
+                k = (1 - abs(x - xi)) * (1 - abs(y - yi))
+                out[b, q, m] += k * weights[b, q, m, l, p] * \
+                    value[b, starts[l] + yi * w + xi, m]
+    return out.reshape(n, queries, heads * c)
+
+
+def test_ms_deform_attn_without_the_compiled_op():
+    rng = np.random.RandomState(0)
+    shapes = np.array([[6, 9], [3, 5]])
+    starts = np.array([0, 54])
+    value = rng.randn(2, 69, 2, 4).astype('float32')
+    # some of the samples fall outside the levels
+    locations = rng.uniform(-0.3, 1.3, (2, 7, 2, 2, 4, 2)).astype('float32')
+    weights = rng.rand(2, 7, 2, 2, 4).astype('float32')
+    out = msda.ms_deform_attn_paddle(* [
+        paddle.to_tensor(a) for a in (value, shapes, starts, locations, weights)
+    ])
+    np.testing.assert_allclose(
+        out.numpy(),
+        naive_ms_deform_attn(value, shapes, starts, locations, weights),
+        atol=1e-5)
+
+
+def test_old_hrformer_checkpoint_names():
+    from convert_hrformer_checkpoint import rename
+    assert rename('backbone.bn1._mean') == 'backbone.conv1._batch_norm._mean'
+    assert rename('backbone.layer1.0.conv3.weight') == \
+        'backbone.layer1.0.conv3._conv.weight'
+    assert rename('backbone.stage2.0.branches.0.0.mlp.norm2.bias') == \
+        'backbone.stage2.0.branches.0.0.mlp.dw3x3._batch_norm.bias'
+    assert rename('backbone.stage3.0.fuse_layers.2.0.1.3.weight') == \
+        'backbone.stage3.0.fuse_layers.2.0.1.1._batch_norm.weight'
+    # already current, or not a tensor of the backbone's ConvBN layers
+    for key in ('backbone.stage2.0.branches.0.0.norm1.weight',
+                'backbone.conv1._conv.weight', 'head.conv1.weight'):
+        assert rename(key) == key
