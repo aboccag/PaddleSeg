@@ -130,7 +130,7 @@ class UPerNetCAE(nn.Layer):
         for i, feat in enumerate(feats):
             feats[i] = paddle.reshape(paddle.transpose(self.norm(feat),
                                                        perm=[0, 2, 1]),
-                                      shape=[B, -1, Hp, Wp])
+                                      shape=[B, feat.shape[2], Hp, Wp])
 
         ops = [self.fpn1, self.fpn2, self.fpn3, self.fpn4]
         for i in range(len(feats)):
