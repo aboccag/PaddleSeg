@@ -9,6 +9,53 @@ import paddle.nn.functional as F
 from paddleseg.cvlibs import param_init
 from paddleseg.cvlibs.param_init import constant_init, xavier_uniform
 
+try:
+    # The compiled CUDA operator, faster to train with:
+    # https://paddleseg.bj.bcebos.com/dygraph/customized_ops/ms_deform_attn.zip
+    import ms_deform_attn
+except ImportError:
+    ms_deform_attn = None
+
+
+def ms_deform_attn_paddle(value, spatial_shapes, level_start_index,
+                          sampling_locations, attention_weights):
+    """
+    The compiled operator `ms_deform_attn` in Paddle operators: for each query
+    and head, the weighted sum of the bilinear samples of `value`, zero outside
+    each level.
+
+    Args:
+        value (Tensor): (N, \\sum_l H_l * W_l, n_heads, C)
+        spatial_shapes (Tensor): (n_levels, 2), the (H_l, W_l)
+        level_start_index (Tensor): (n_levels, )
+        sampling_locations (Tensor): (N, Len_q, n_heads, n_levels, n_points, 2), (x, y) in [0, 1]
+        attention_weights (Tensor): (N, Len_q, n_heads, n_levels, n_points)
+
+    Returns:
+        Tensor: (N, Len_q, n_heads * C)
+    """
+    _, _, n_heads, depth = value.shape
+    _, len_q, _, n_levels, n_points, _ = sampling_locations.shape
+    value = value.transpose([0, 2, 3, 1])  # N, n_heads, C, Len_in
+    grids = (2 * sampling_locations - 1).transpose([0, 2, 1, 3, 4, 5])
+    weights = attention_weights.transpose([0, 2, 1, 3, 4])
+
+    output = 0.
+    for level in range(n_levels):
+        h, w = spatial_shapes[level, 0], spatial_shapes[level, 1]
+        start = level_start_index[level]
+        feat = value[:, :, :, start:start + h * w].reshape([-1, depth, h, w])
+        grid = grids[:, :, :, level].reshape([-1, len_q, n_points, 2])
+        sampled = F.grid_sample(
+            feat,
+            grid,
+            mode='bilinear',
+            padding_mode='zeros',
+            align_corners=False)  # N * n_heads, C, Len_q, n_points
+        weight = weights[:, :, :, level].reshape([-1, 1, len_q, n_points])
+        output = output + (sampled * weight).sum(-1)
+    return output.reshape([-1, n_heads * depth, len_q]).transpose([0, 2, 1])
+
 
 class MSDeformAttn(nn.Layer):
 
@@ -146,19 +193,16 @@ class MSDeformAttn(nn.Layer):
             raise ValueError(
                 'Last dim of reference_points must be 2 or 4, but get {} instead.'
                 .format(reference_points.shape[-1]))
-        try:
-            import ms_deform_attn
-        except:
-            print(
-                "Import ms_deform_attn failed. Please download the following file and refer to "
-                "the readme to install ms_deform_attn lib: "
-                "https://paddleseg.bj.bcebos.com/dygraph/customized_ops/ms_deform_attn.zip"
-            )
-            exit()
-        output = ms_deform_attn.ms_deform_attn(value, input_spatial_shapes,
-                                               input_level_start_index,
-                                               sampling_locations,
-                                               attention_weights,
-                                               self.im2col_step)
+        if ms_deform_attn is not None:
+            output = ms_deform_attn.ms_deform_attn(value, input_spatial_shapes,
+                                                   input_level_start_index,
+                                                   sampling_locations,
+                                                   attention_weights,
+                                                   self.im2col_step)
+        else:
+            output = ms_deform_attn_paddle(value, input_spatial_shapes,
+                                           input_level_start_index,
+                                           sampling_locations,
+                                           attention_weights)
         output = self.output_proj(output)
         return output
