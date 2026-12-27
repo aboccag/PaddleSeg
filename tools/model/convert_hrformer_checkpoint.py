@@ -15,15 +15,22 @@
 Rename the tensors of the published `ocrnet_hrformer_small_cityscapes_1024x512_80k`
 checkpoint, saved before HRFormer grouped its convolutions and batch norms in
 `layers.ConvBN`: `set_dict` leaves two thirds of the current model at random.
-No value is changed.
+No value is changed. A file that is not such a checkpoint is refused: nothing to
+rename, or a backbone that does not fit HRFormer_small.
 
     python tools/model/convert_hrformer_checkpoint.py old.pdparams new.pdparams
 """
 
+import os
 import re
 import sys
 
 import paddle
+
+sys.path.append(
+    os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
+
+from paddleseg.models.backbones.hrformer import HRFormer_small
 
 
 def _conv_bn(prefix, leaf, is_conv):
@@ -61,5 +68,41 @@ def convert(state_dict):
     return new
 
 
+def check_backbone(state_dict):
+    """Raise unless the `backbone.` tensors are exactly those of HRFormer_small."""
+    expected = {
+        'backbone.' + k: list(v.shape)
+        for k, v in HRFormer_small().state_dict().items()
+    }
+    found = {
+        k: list(v.shape)
+        for k, v in state_dict.items() if k.startswith('backbone.')
+    }
+    wrong = sorted(k for k in expected.keys() | found.keys()
+                   if expected.get(k) != found.get(k))
+    if wrong:
+        raise ValueError(
+            '{} backbone tensors do not fit HRFormer_small, first {}: shape {} '
+            'in the file, {} in the model.'.format(
+                len(wrong), wrong[0], found.get(wrong[0]),
+                expected.get(wrong[0])))
+
+
+def main(old_path, new_path):
+    old = paddle.load(old_path)
+    renamed = sum(rename(k) != k for k in old)
+    if not renamed:
+        raise ValueError(
+            'Nothing to rename in {}: it is already converted, or it is not a '
+            'whole OCRNet HRFormer checkpoint.'.format(old_path))
+    new = convert(old)
+    check_backbone(new)
+    paddle.save(new, new_path)
+    print('{} of {} tensors renamed, written to {}'.format(
+        renamed, len(old), new_path))
+
+
 if __name__ == '__main__':
-    paddle.save(convert(paddle.load(sys.argv[1])), sys.argv[2])
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    main(*sys.argv[1:])

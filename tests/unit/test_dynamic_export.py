@@ -6,6 +6,7 @@ batch size, height and width, and the exported graph gives the dygraph output.
 """
 
 import os
+import re
 import sys
 
 import cv2
@@ -375,16 +376,65 @@ def test_ms_deform_attn_without_the_compiled_op():
         atol=1e-5)
 
 
-def test_old_hrformer_checkpoint_names():
-    from convert_hrformer_checkpoint import rename
-    assert rename('backbone.bn1._mean') == 'backbone.conv1._batch_norm._mean'
-    assert rename('backbone.layer1.0.conv3.weight') == \
-        'backbone.layer1.0.conv3._conv.weight'
-    assert rename('backbone.stage2.0.branches.0.0.mlp.norm2.bias') == \
-        'backbone.stage2.0.branches.0.0.mlp.dw3x3._batch_norm.bias'
-    assert rename('backbone.stage3.0.fuse_layers.2.0.1.3.weight') == \
-        'backbone.stage3.0.fuse_layers.2.0.1.1._batch_norm.weight'
-    # already current, or not a tensor of the backbone's ConvBN layers
-    for key in ('backbone.stage2.0.branches.0.0.norm1.weight',
-                'backbone.conv1._conv.weight', 'head.conv1.weight'):
-        assert rename(key) == key
+def old_hrformer_name(key):
+    """The name that a tensor of the current HRFormer had before `ConvBN`."""
+    if '._conv.' not in key and '._batch_norm.' not in key:
+        return key
+    path, leaf = re.split(r'\._conv\.|\._batch_norm\.', key)
+    path, last = path.rsplit('.', 1)
+    is_bn = '._batch_norm.' in key
+    if path.endswith('.mlp'):
+        norm = {'fc1': 'norm1', 'dw3x3': 'norm2', 'fc2': 'norm3'}[last]
+        last = norm if is_bn else last
+    elif last.startswith('conv'):
+        last = last.replace('conv', 'bn') if is_bn else last
+    else:
+        last = str(2 * int(last) + is_bn)
+    return '.'.join([path, last, leaf])
+
+
+@pytest.fixture(scope='module')
+def old_hrformer():
+    current = hrformer.HRFormer_small().state_dict()
+    old = {old_hrformer_name('backbone.' + k): v for k, v in current.items()}
+    old['head.conv1.weight'] = paddle.ones([2])
+    return old, current
+
+
+def test_old_hrformer_checkpoint_names(old_hrformer, tmp_path, capsys):
+    from convert_hrformer_checkpoint import main, rename
+    mlp = 'backbone.stage2.0.branches.0.0.mlp.'
+    for old, new in (('norm1', 'fc1'), ('norm2', 'dw3x3'), ('norm3', 'fc2')):
+        assert rename(mlp + old + '.bias') == mlp + new + '._batch_norm.bias'
+        assert rename(mlp + new + '.weight') == mlp + new + '._conv.weight'
+    old, current = old_hrformer
+    changed = sum('backbone.' + k not in old for k in current)
+    assert changed > 1000
+    paddle.save(old, str(tmp_path / 'old'))
+    main(str(tmp_path / 'old'), str(tmp_path / 'new'))
+    new = paddle.load(str(tmp_path / 'new'))
+    assert set(new) == {'backbone.' + k for k in current} | {'head.conv1.weight'}
+    for k, v in current.items():
+        np.testing.assert_array_equal(new['backbone.' + k].numpy(), v.numpy())
+    assert '{} of {}'.format(changed, len(old)) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('fault', [
+    'no prefix', 'already converted', 'other model', 'missing', 'other shape'
+])
+def test_hrformer_converter_refuses(fault, old_hrformer, tmp_path):
+    from convert_hrformer_checkpoint import main
+    old, current = old_hrformer
+    key = 'backbone.stage2.0.branches.0.0.mlp.norm1.weight'
+    assert key in old
+    state = {
+        'no prefix': {k.replace('backbone.', '', 1): v for k, v in old.items()},
+        'already converted': {'backbone.' + k: v for k, v in current.items()},
+        'other model': SegNet(5).state_dict(),
+        'missing': {k: v for k, v in old.items() if k != key},
+        'other shape': dict(old, **{key: paddle.ones([7])}),
+    }[fault]
+    paddle.save(state, str(tmp_path / 'old'))
+    with pytest.raises(ValueError):
+        main(str(tmp_path / 'old'), str(tmp_path / 'new'))
+    assert not (tmp_path / 'new').exists()
