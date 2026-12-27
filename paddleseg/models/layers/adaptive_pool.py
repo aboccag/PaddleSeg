@@ -49,7 +49,9 @@ class AdaptivePool2D(nn.Layer):
     def forward(self, x):
         h, w = x.shape[2:]
         if isinstance(h, int) and isinstance(w, int):
+            # a list: to_static training fails on an int once the shape changes
+            output_size = [self.output_size] * 2
             if self.mode == 'avg':
-                return F.adaptive_avg_pool2d(x, self.output_size)
-            return F.adaptive_max_pool2d(x, self.output_size)
+                return F.adaptive_avg_pool2d(x, output_size)
+            return F.adaptive_max_pool2d(x, output_size)
         return self._pool_axis(self._pool_axis(x, 2, h), 3, w)

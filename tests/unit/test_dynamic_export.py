@@ -19,7 +19,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, 'tools/model')]
 from paddleseg.deploy.export import WrappedModel
 from paddleseg.models import gscnn, layers
 from paddleseg.models.backbones import hrformer, resnet_vd, swin_transformer
-from paddleseg.models.dmnet import DCM
+from paddleseg.models.dmnet import DCM, DMNet
 from paddleseg.models.ginet import GINet
 from paddleseg.models.layers import ms_deformable_attention as msda
 from paddleseg.models.maskformer import MaskFormer
@@ -124,6 +124,39 @@ def test_exported_graph_gives_the_dygraph_output(name, tmp_path):
         assert out.shape == exp.shape
         np.testing.assert_allclose(
             out, exp, rtol=0, atol=2e-5 * max(1., np.abs(exp).max()))
+
+
+def test_dmnet_to_static_follows_dygraph_when_the_shape_changes():
+    """`--to_static_training`: training, then an evaluation of batch 1."""
+
+    def net():
+        return DMNet(
+            5, resnet_vd.ResNet18_vd(), mid_channels=8, filter_sizes=[1, 3])
+
+    paddle.seed(0)
+    dygraph, static = net(), net()
+    static.set_state_dict(dygraph.state_dict())
+    traced = paddle.jit.to_static(static)
+    rng = np.random.RandomState(0)
+    for training, shape in [(True, (2, 3, 64, 64)), (False, (1, 3, 96, 128)),
+                            (True, (2, 3, 64, 96)), (False, (1, 3, 128, 128)),
+                            (True, (3, 3, 96, 64))]:
+        x = rng.randn(*shape).astype('float32')
+        results = []
+        for model, call in ((dygraph, dygraph), (static, traced)):
+            model.train() if training else model.eval()
+            model.clear_gradients()
+            outputs = call(paddle.to_tensor(x))
+            if training:
+                sum((o**2).mean() for o in outputs).backward()
+            results.append([o.numpy() for o in outputs] + [
+                p.grad.numpy() for p in model.parameters()
+                if training and p.grad is not None
+            ])
+        assert len(results[0]) == len(results[1]) > (2 if training else 0)
+        for exp, out in zip(*results):
+            np.testing.assert_allclose(
+                out, exp, rtol=0, atol=1e-4 * max(1e-3, np.abs(exp).max()))
 
 
 class CannyInput(paddle.nn.Layer):
