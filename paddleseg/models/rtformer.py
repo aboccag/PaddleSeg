@@ -393,6 +393,19 @@ class ExternalAttention(nn.Layer):
         x = x.reshape([0, self.inter_channels, h, w])
         return x
 
+    def _cross_attn_dynamic_batch(self, x, cross_k, cross_v):
+        """
+        The two 1x1 grouped convolutions of `forward` as matrix products, for
+        an exported graph with a dynamic batch size: `groups` is an attribute
+        of the operator, it cannot be a run-time value.
+        """
+        h, w = x.shape[2:]
+        k = cross_k.reshape([-1, self.inter_channels, self.in_channels])
+        v = cross_v.reshape([-1, self.in_channels, self.inter_channels])
+        attn = paddle.matmul(k, x.flatten(2)) * (self.inter_channels**-0.5)
+        attn = F.softmax(attn, axis=1)  # n,144,h*w
+        return paddle.matmul(v, attn).reshape([-1, self.in_channels, h, w])
+
     def forward(self, x, cross_k=None, cross_v=None):
         """
         Args:
@@ -414,6 +427,8 @@ class ExternalAttention(nn.Layer):
             assert (cross_k is not None) and (cross_v is not None), \
                 "cross_k and cross_v should no be None when use_cross_kv"
             B = x.shape[0]
+            if not isinstance(B, int):
+                return self._cross_attn_dynamic_batch(x, cross_k, cross_v)
             assert B > 0, "The first dim of x ({}) should be greater than 0, please set input_shape for export.py".format(
                 B)
             x = x.reshape([1, -1, 0, 0])  # n,c_in,h,w -> 1,n*c_in,h,w
@@ -490,8 +505,7 @@ class EABlock(nn.Layer):
         if use_cross_kv:
             self.cross_kv = nn.Sequential(
                 bn2d(out_channels_l),
-                nn.AdaptiveMaxPool2D(output_size=(self.cross_size,
-                                                  self.cross_size)),
+                layers.AdaptivePool2D(self.cross_size, 'max'),
                 conv2d(out_channels_l, 2 * out_channels_h, 1, 1, 0))
             self.cross_kv.apply(self._init_weights)
 

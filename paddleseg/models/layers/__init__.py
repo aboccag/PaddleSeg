@@ -21,3 +21,4 @@ from .wrap_functions import *
 from .tensor_fusion import UAFM_SpAtten, UAFM_SpAtten_S, UAFM_ChAtten, UAFM_ChAtten_S, UAFM, UAFMMobile, UAFMMobile_SpAtten
 from .polaried_self_attention import PolarizedSelfAttentionModule
 from .nmf_2d import NMF2D
+from .adaptive_pool import AdaptivePool2D

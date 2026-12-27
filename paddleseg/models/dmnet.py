@@ -115,7 +115,7 @@ class DCM(nn.Layer):
         else:
             self.pad = (pad + 1, pad, pad + 1, pad)
 
-        self.avg_pool = nn.AdaptiveAvgPool2D(filter_size)
+        self.avg_pool = layers.AdaptivePool2D(filter_size, 'avg')
         self.filter_gen_conv = nn.Conv2D(in_channels, channels, 1)
         self.input_redu_conv = layers.ConvBNReLU(in_channels, channels, 1)
 
@@ -125,21 +125,40 @@ class DCM(nn.Layer):
         if self.fusion:
             self.fusion_conv = layers.ConvBNReLU(channels, channels, 1)
 
+    def _filter_dynamic_batch(self, x, generated_filter):
+        """
+        The depthwise convolution of `forward`, one filter per image and
+        channel, as a sum of shifted products, for an exported graph with a
+        dynamic batch size: `groups` is an attribute of the operator, it cannot
+        be a run-time value.
+        """
+        h, w = x.shape[2:]
+        x = F.pad(x, self.pad, mode='constant', value=0)
+        output = 0.
+        for i in range(self.filter_size):
+            for j in range(self.filter_size):
+                output = output + x[:, :, i:i + h, j:j + w] * \
+                    generated_filter[:, :, i:i + 1, j:j + 1]
+        return output
+
     def forward(self, x):
         generated_filter = self.filter_gen_conv(self.avg_pool(x))
         x = self.input_redu_conv(x)
         b, c, h, w = x.shape
-        assert b > 0, "The batch size of x need to be bigger than 0, but got {}.".format(
-            b)
-        x = paddle.unsqueeze(
-            paddle.flatten(
-                x, start_axis=0, stop_axis=1), axis=0)
-        generated_filter = generated_filter.reshape(
-            [b * c, 1, self.filter_size, self.filter_size])
+        if isinstance(b, int):
+            assert b > 0, "The batch size of x need to be bigger than 0, but got {}.".format(
+                b)
+            x = paddle.unsqueeze(
+                paddle.flatten(
+                    x, start_axis=0, stop_axis=1), axis=0)
+            generated_filter = generated_filter.reshape(
+                [b * c, 1, self.filter_size, self.filter_size])
 
-        x = F.pad(x, self.pad, mode='constant', value=0)
-        output = F.conv2d(x, weight=generated_filter, groups=b * c)
-        output = output.reshape([b, self.channels, h, w])
+            x = F.pad(x, self.pad, mode='constant', value=0)
+            output = F.conv2d(x, weight=generated_filter, groups=b * c)
+            output = output.reshape([b, self.channels, h, w])
+        else:
+            output = self._filter_dynamic_batch(x, generated_filter)
         output = self.norm(output)
         output = self.act(output)
         if self.fusion:
