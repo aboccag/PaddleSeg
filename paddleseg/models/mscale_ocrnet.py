@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import numpy as np
 import paddle
 import paddle.nn as nn
 import paddle.nn.functional as F
@@ -79,8 +80,9 @@ class MscaleOCRNet(nn.Layer):
             raise ValueError("`len(scales)` must be larger than 0.")
 
         # Python numbers, not a tensor: the comparison below is then settled at
-        # export time and leaves no `if` in the graph.
-        for s in scales:
+        # export time and leaves no `if` in the graph. Rounded to float32, as the
+        # tensor was: the sizes, truncated, depend on it (0.7 * 70 is 48, not 49).
+        for s in [float(np.float32(s)) for s in scales]:
             x = F.interpolate(x_1x, scale_factor=s, mode='bilinear')
             outs = self._fwd(x)
             pred_out = outs['pred_out']

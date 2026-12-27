@@ -23,6 +23,7 @@ from paddleseg.models.dmnet import DCM, DMNet
 from paddleseg.models.ginet import GINet
 from paddleseg.models.layers import ms_deformable_attention as msda
 from paddleseg.models.maskformer import MaskFormer
+from paddleseg.models.mscale_ocrnet import MscaleOCRNet
 from paddleseg.models.rtformer import RTFormer
 from paddleseg.models.segnet import SegNet
 
@@ -209,6 +210,41 @@ def test_exported_gscnn_wraps_the_image_as_dygraph_does(tmp_path):
     out, = run_exported(First(fresh()), tmp_path, [x], spec)
     exp = paddle.nn.functional.softmax(paddle.to_tensor(logit), axis=1).numpy()
     np.testing.assert_allclose(out, exp, rtol=0, atol=2e-5)
+
+
+class ThreeScales(MscaleOCRNet):
+    """The fusion of MscaleOCRNet, its network replaced by the image itself."""
+
+    def __init__(self, scales):
+        paddle.nn.Layer.__init__(self)
+        self.scales, self.sizes = scales, []
+
+    def _fwd(self, x):
+        self.sizes.append(tuple(x.shape[2:]))
+        return {
+            'pred_out': x[:, :2],
+            'aux_out': x[:, :2],
+            'logit_attn': paddle.nn.functional.sigmoid(x[:, 2:])
+        }
+
+    def forward(self, x):
+        return self.nscale_forward(x, self.scales)[0]
+
+
+@pytest.mark.parametrize('scales, sizes', [
+    ([.5, 1., 2.], [(140, 200), (70, 100), (35, 50)]),
+    # the scales are rounded to float32 before the size is truncated
+    ([.7, 1., 1.3], [(90, 129), (70, 100), (48, 69)]),
+])
+def test_mscale_ocrnet_fusion(scales, sizes, tmp_path):
+    x = np.random.RandomState(0).randn(1, 3, 70, 100).astype('float32')
+    net = ThreeScales(scales)
+    net.eval()
+    exp = net(paddle.to_tensor(x)).numpy()
+    assert net.sizes == sizes
+    fresh = ThreeScales(scales)
+    out, = run_exported(fresh, tmp_path, [x], [None, 3, None, None])
+    np.testing.assert_allclose(out, exp, rtol=0, atol=1e-5)
 
 
 @pytest.mark.parametrize('mode', ['avg', 'max'])
