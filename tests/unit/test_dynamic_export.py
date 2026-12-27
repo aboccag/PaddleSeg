@@ -19,7 +19,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'tools/model')]
 
 from paddleseg.deploy.export import WrappedModel
-from paddleseg.models import gscnn, layers
+from paddleseg.models import gscnn, layers, upernet_cae
 from paddleseg.models.backbones import hrformer, resnet_vd, swin_transformer
 from paddleseg.models.dmnet import DCM, DMNet
 from paddleseg.models.ginet import GINet
@@ -101,7 +101,13 @@ def build(name):
     if name == 'segnet':
         return SegNet(5)
     if name == 'ginet':
-        return GINet(5, resnet_vd.ResNet50_vd(output_stride=8))
+        net = GINet(5, resnet_vd.ResNet50_vd(output_stride=8))
+        # as built, the embedding is zero and its batch norms are the identity
+        net.head.inp.set_value(paddle.randn(net.head.inp.shape))
+        for bn in (net.head.fc1[1], net.head.fc2[1]):
+            for tensor in (bn._mean, bn._variance, bn.weight, bn.bias):
+                tensor.set_value(paddle.rand(tensor.shape) + .5)
+        return net
 
 
 @pytest.mark.parametrize('name', [
@@ -127,6 +133,33 @@ def test_exported_graph_gives_the_dygraph_output(name, tmp_path):
         assert out.shape == exp.shape
         np.testing.assert_allclose(
             out, exp, rtol=0, atol=2e-5 * max(1., np.abs(exp).max()))
+
+
+class ClassEmbedding(paddle.nn.Layer):
+    """What GINet's head makes of its class vectors: an untrained network hardly
+    lets it through to the logits."""
+
+    def __init__(self, head):
+        super().__init__()
+        self.head = head
+
+    def forward(self, x):
+        out = self.head._embed(self.head.fc1, self.head.inp)
+        return self.head._embed(self.head.fc2, out) + 0 * x.mean()
+
+
+def test_exported_ginet_normalises_the_class_embedding(tmp_path):
+    paddle.seed(0)
+    head = build('ginet').head
+    head.eval()
+    with paddle.no_grad():
+        exp = head.fc2(head.fc1(head.inp)).numpy()
+    assert exp.std() > 0.1
+    x = np.ones((1, 3, 8, 8), 'float32')
+    out, = run_exported(ClassEmbedding(head), tmp_path, [x],
+                        [None, 3, None, None])
+    np.testing.assert_allclose(
+        out, exp, rtol=0, atol=2e-5 * max(1., np.abs(exp).max()))
 
 
 def test_dmnet_to_static_follows_dygraph_when_the_shape_changes():
@@ -247,6 +280,44 @@ def test_mscale_ocrnet_fusion(scales, sizes, tmp_path):
     fresh = ThreeScales(scales)
     out, = run_exported(fresh, tmp_path, [x], [None, 3, None, None])
     np.testing.assert_allclose(out, exp, rtol=0, atol=1e-5)
+
+
+class PatchEmbed(paddle.nn.Layer):
+    """What UPerNetCAE reads of its backbone: four sequences and a shape."""
+
+    def __init__(self):
+        super().__init__()
+        self.proj = paddle.nn.Conv2D(3, 768, 16, 16)
+
+    def forward(self, x):
+        x = self.proj(x)
+        return [x.flatten(2).transpose([0, 2, 1])] * 4, x.shape
+
+
+def test_upernet_cae_exports_with_a_dynamic_batch(tmp_path, monkeypatch):
+    # no CPU kernel for the synchronised one; tools/export.py converts it
+    monkeypatch.setattr(upernet_cae.nn, 'SyncBatchNorm', paddle.nn.BatchNorm2D)
+
+    def net():
+        return First(
+            upernet_cae.UPerNetCAE(
+                5, PatchEmbed(), [0, 1, 2, 3], channels=16, fpn_channels=16,
+                head_channels=768, channels_fpn=[768] * 4))
+
+    paddle.seed(0)
+    model, fresh = net(), net()
+    fresh.set_state_dict(model.state_dict())
+    model.eval()
+    inputs = [
+        np.random.RandomState(0).rand(b, 3, 64, 96).astype('float32')
+        for b in (1, 2)
+    ]
+    with paddle.no_grad():
+        expected = [model(paddle.to_tensor(x)).numpy() for x in inputs]
+    outputs = run_exported(fresh, tmp_path, inputs, [None, 3, 64, 96])
+    for out, exp in zip(outputs, expected):
+        np.testing.assert_allclose(
+            out, exp, rtol=0, atol=2e-5 * max(1., np.abs(exp).max()))
 
 
 @pytest.mark.parametrize('mode', ['avg', 'max'])
@@ -375,6 +446,37 @@ def test_ms_deform_attn_without_the_compiled_op():
         out.numpy(),
         naive_ms_deform_attn(value, shapes, starts, locations, weights),
         atol=1e-5)
+
+
+def test_ms_deform_attn_gradients():
+    rng = np.random.RandomState(0)
+    shapes, starts = np.array([[6, 9], [3, 5]]), np.array([0, 54])
+    arrays = [
+        rng.randn(1, 69, 2, 3), rng.uniform(-0.1, 1.1, (1, 3, 2, 2, 2, 2)),
+        rng.rand(1, 3, 2, 2, 2)
+    ]
+    cotangent = rng.randn(1, 3, 6)
+
+    def naive(value, locations, weights):
+        return (naive_ms_deform_attn(value, shapes, starts, locations, weights) *
+                cotangent).sum()
+
+    tensors = [paddle.to_tensor(a, stop_gradient=False) for a in arrays]
+    out = msda.ms_deform_attn_paddle(tensors[0],
+                                     paddle.to_tensor(shapes),
+                                     paddle.to_tensor(starts), *tensors[1:])
+    (out * paddle.to_tensor(cotangent)).sum().backward()
+    for k, tensor in enumerate(tensors):
+        numeric = np.zeros(arrays[k].shape)
+        # `value` is large: a part of it is enough
+        for index in list(np.ndindex(*numeric.shape))[:100]:
+            step = np.zeros(numeric.shape)
+            step[index] = 1e-6
+            low, high = list(arrays), list(arrays)
+            low[k], high[k] = arrays[k] - step, arrays[k] + step
+            numeric[index] = (naive(*high) - naive(*low)) / 2e-6
+            assert abs(tensor.grad.numpy()[index] - numeric[index]) < 1e-6
+        assert np.abs(numeric).max() > 0.1
 
 
 @pytest.mark.parametrize('state', ['missing', 'broken'])
