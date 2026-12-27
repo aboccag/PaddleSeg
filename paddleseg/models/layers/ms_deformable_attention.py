@@ -8,13 +8,26 @@ import paddle.nn.functional as F
 
 from paddleseg.cvlibs import param_init
 from paddleseg.cvlibs.param_init import constant_init, xavier_uniform
+from paddleseg.utils import logger
 
 try:
     # The compiled CUDA operator, faster to train with:
     # https://paddleseg.bj.bcebos.com/dygraph/customized_ops/ms_deform_attn.zip
     import ms_deform_attn
-except ImportError:
+except Exception as e:  # not installed, or built for another Paddle
     ms_deform_attn = None
+    _missing_op = '{}: {}'.format(type(e).__name__, e)
+_warned = False
+
+
+def _warn_missing_op():
+    global _warned
+    if ms_deform_attn is None and not _warned:
+        _warned = True
+        logger.warning(
+            'The compiled operator `ms_deform_attn` cannot be used ({}). '
+            'MSDeformAttn falls back to Paddle operators: same formula, slower.'
+            .format(_missing_op))
 
 
 def ms_deform_attn_paddle(value, spatial_shapes, level_start_index,
@@ -75,6 +88,7 @@ class MSDeformAttn(nn.Layer):
             ratio (float, optional): The ratio of channels for Linear. Default: 1.0
         """
         super().__init__()
+        _warn_missing_op()
         if d_model % n_heads != 0:
             raise ValueError('d_model must be divisible by n_heads, '
                              'but got {} and {}'.format(d_model, n_heads))

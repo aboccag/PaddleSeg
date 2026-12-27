@@ -5,6 +5,7 @@ batch size, height and width, and the exported graph gives the dygraph output.
     python -m pytest tests/unit
 """
 
+import importlib
 import os
 import re
 import sys
@@ -374,6 +375,30 @@ def test_ms_deform_attn_without_the_compiled_op():
         out.numpy(),
         naive_ms_deform_attn(value, shapes, starts, locations, weights),
         atol=1e-5)
+
+
+@pytest.mark.parametrize('state', ['missing', 'broken'])
+def test_ms_deform_attn_says_once_that_it_falls_back(state, tmp_path,
+                                                     monkeypatch):
+    from paddleseg.utils import logger
+    messages = []
+    monkeypatch.setattr(logger, 'warning', messages.append)
+    if state == 'missing':
+        monkeypatch.setitem(sys.modules, 'ms_deform_attn', None)
+    else:
+        (tmp_path / 'ms_deform_attn.py').write_text(
+            "raise RuntimeError('undefined symbol')")
+        monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        importlib.reload(msda)
+        assert not messages  # nobody uses the operator yet
+        for _ in range(2):
+            msda.MSDeformAttn(16, n_levels=1, n_heads=2, n_points=2)
+        assert len(messages) == 1 and 'ms_deform_attn' in messages[0]
+        assert state == 'missing' or 'undefined symbol' in messages[0]
+    finally:
+        monkeypatch.undo()
+        importlib.reload(msda)
 
 
 def old_hrformer_name(key):
