@@ -17,33 +17,27 @@ class PadHelper:
             self.lgs = to_2tuple(self.lgs)
         assert len(self.lgs) == 2, "The length of self.lgs must be 2."
 
-    def pad_if_needed(self, x, size):
-        n, h, w, c = size
-        pad_h = paddle.cast(
-            paddle.ceil(h / self.lgs[0]) * self.lgs[0] - h, paddle.int32)
-        pad_w = paddle.cast(
-            paddle.ceil(w / self.lgs[1]) * self.lgs[1] - w, paddle.int32)
-        if pad_h > 0 or pad_w > 0:  # center-pad the feature on H and W axes
-            return F.pad(x,
-                         paddle.to_tensor([
-                             pad_w // 2, pad_w - pad_w // 2, pad_h // 2,
-                             pad_h - pad_h // 2
-                         ],
-                                          dtype='int32').reshape([-1]),
-                         data_format='NHWC')
-        return x
+    def pad_size(self, h, w):
+        """The padding of H and W. Integer arithmetic only: in an exported graph they are run-time sizes."""
+        pad_h = (self.lgs[0] - h % self.lgs[0]) % self.lgs[0]
+        pad_w = (self.lgs[1] - w % self.lgs[1]) % self.lgs[1]
+        return pad_h, pad_w
 
-    def depad_if_needed(self, x, size):
+    def pad(self, x, size):
+        """Center-pad the feature on H and W axes."""
         n, h, w, c = size
-        pad_h = paddle.cast(
-            paddle.ceil(h / self.lgs[0]) * self.lgs[0] - h,
-            paddle.int32).reshape([-1])
-        pad_w = paddle.cast(
-            paddle.ceil(w / self.lgs[1]) * self.lgs[1] - w,
-            paddle.int32).reshape([-1])
-        if pad_h > 0 or pad_w > 0:  # remove the center-padding on feature
-            return x[:, pad_h // 2:pad_h // 2 + h, pad_w // 2:pad_w // 2 + w, :]
-        return x
+        pad_h, pad_w = self.pad_size(h, w)
+        x = F.pad(x, [
+            pad_w // 2, pad_w - pad_w // 2, pad_h // 2, pad_h - pad_h // 2
+        ],
+                  data_format='NHWC')
+        return x, [n, h + pad_h, w + pad_w, c]
+
+    def depad(self, x, size):
+        """Remove the center-padding on feature."""
+        n, h, w, c = size
+        pad_h, pad_w = self.pad_size(h, w)
+        return x[:, pad_h // 2:pad_h // 2 + h, pad_w // 2:pad_w // 2 + w, :]
 
 
 class LocalPermuteHelper:
@@ -191,7 +185,7 @@ class Attention(nn.MultiHeadAttention):
             v = v.reshape([-1, bsz * self.num_heads,
                            v_head_dim]).transpose([1, 0, 2])
 
-        src_len = k.shape[1]
+        src_len = key.shape[0]
 
         if key_padding_mask is not None:
             assert key_padding_mask.shape[0] == bsz
@@ -214,9 +208,6 @@ class Attention(nn.MultiHeadAttention):
                 key_padding_mask = F.pad(key_padding_mask, (0, 1))
 
         attn_output_weights = paddle.bmm(q, k.transpose([0, 2, 1]))
-        assert list(attn_output_weights.shape) == [
-            bsz * self.num_heads, tgt_len, src_len
-        ]
         """ Add relative position embedding."""
         if self.rpe and rpe:
             # NOTE: for simplicity, we assume src_len == tgt_len == window_size**2 here
@@ -259,8 +250,6 @@ class Attention(nn.MultiHeadAttention):
                                         training=self.training)
 
         attn_output = paddle.bmm(attn_output_weights, v)
-        assert list(
-            attn_output.shape) == [bsz * self.num_heads, tgt_len, v_head_dim]
         attn_output = (attn_output.transpose([1, 0, 2]).reshape(
             [tgt_len, bsz, self.vdim]))
         if do_out_proj:
@@ -305,9 +294,9 @@ class InterlacedPoolAttention(nn.Layer):
         B, N, C = x.shape
         x = x.reshape([B, H, W, C])
         # pad
-        x_pad = self.pad_helper.pad_if_needed(x, x.shape)
+        x_pad, pad_shape = self.pad_helper.pad(x, [B, H, W, C])
         # permute
-        x_permute = self.permute_helper.permute(x_pad, x_pad.shape)
+        x_permute = self.permute_helper.permute(x_pad, pad_shape)
         # attention
         out, _, _ = self.attn(x_permute,
                               x_permute,
@@ -315,8 +304,8 @@ class InterlacedPoolAttention(nn.Layer):
                               rpe=self.with_rpe,
                               **kwargs)
         # reverse permutation
-        out = self.permute_helper.rev_permute(out, x_pad.shape)
-        out = self.pad_helper.depad_if_needed(out, x.shape)
+        out = self.permute_helper.rev_permute(out, pad_shape)
+        out = self.pad_helper.depad(out, [B, H, W, C])
         return out.reshape([B, N, C])
 
 
@@ -348,11 +337,7 @@ class MlpDWBN(nn.Layer):
     def forward(self, x, H, W):
         if x.dim() == 3:
             B, N, C = x.shape
-            if N == (H * W + 1):
-                cls_tokens = x[:, 0, :]
-                x_ = x[:, 1:, :].transpose([0, 2, 1]).reshape([B, C, H, W])
-            else:
-                x_ = x.transpose([0, 2, 1]).reshape([B, C, H, W])
+            x_ = x.transpose([0, 2, 1]).reshape([B, C, H, W])
 
             x_ = self.fc1(x_)
             x_ = self.act1(x_)
@@ -360,12 +345,7 @@ class MlpDWBN(nn.Layer):
             x_ = self.act2(x_)
             x_ = self.fc2(x_)
             x_ = self.act3(x_)
-            x_ = x_.reshape([B, C, -1]).transpose([0, 2, 1])
-            if N == (H * W + 1):
-                x = paddle.concat((cls_tokens.unsqueeze(1), x_), axis=1)
-            else:
-                x = x_
-            return x
+            return x_.reshape([B, C, -1]).transpose([0, 2, 1])
 
         elif x.dim() == 4:
             x = self.fc1(x)
