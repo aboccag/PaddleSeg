@@ -64,7 +64,7 @@ class MaskFormer(nn.Layer):
     def semantic_inference(self, mask_cls, mask_pred):
         mask_cls = F.softmax(mask_cls)[..., :-1]
         mask_pred = F.sigmoid(mask_pred)
-        semseg = paddle.einsum("qc,qhw->chw", mask_cls, mask_pred)
+        semseg = paddle.einsum("bqc,bqhw->bchw", mask_cls, mask_pred)
         return semseg
 
     def forward(self, x):
@@ -82,24 +82,16 @@ class MaskFormer(nn.Layer):
                 size=(x.shape[-2], x.shape[-1]),
                 mode="bilinear",
                 align_corners=False, )
-            processed_results = []
+            image_size = x.shape[-2:]
+            if self.sem_seg_postprocess_before_inference:
+                mask_pred_results = self.sem_seg_postprocess(
+                    mask_pred_results, image_size, image_size[0], image_size[1])
 
-            for mask_cls_result, mask_pred_result in zip(mask_cls_results,
-                                                         mask_pred_results):
-                image_size = x.shape[-2:]
-                if self.sem_seg_postprocess_before_inference:
-                    mask_pred_result = self.sem_seg_postprocess(
-                        mask_pred_result, image_size, image_size[0],
-                        image_size[1])
+            r = self.semantic_inference(mask_cls_results, mask_pred_results)
 
-                r = self.semantic_inference(mask_cls_result, mask_pred_result)
-
-                if not self.sem_seg_postprocess_before_inference:
-                    r = self.sem_seg_postprocess(r, image_size, image_size[0],
-                                                 image_size[1])
-                processed_results.append({"sem_seg": r})
-
-            r = r[None, ...]
+            if not self.sem_seg_postprocess_before_inference:
+                r = self.sem_seg_postprocess(r, image_size, image_size[0],
+                                             image_size[1])
             return [r]
 
     def sem_seg_postprocess(self, result, img_size, output_height,
@@ -113,21 +105,21 @@ class MaskFormer(nn.Layer):
         resolution from its inputs.
 
         Args:
-            result (Tensor): semantic segmentation prediction logits. A tensor of shape (C, H, W),
+            result (Tensor): semantic segmentation prediction logits. A tensor of shape (B, C, H, W),
                 where C is the number of classes, and H, W are the height and width of the prediction.
             img_size (tuple): image size that segmentor is taking as input.
             output_height, output_width: the desired output resolution.
 
         Returns:
             semantic segmentation prediction (Tensor): A tensor of the shape
-                (C, output_height, output_width) that contains per-pixel soft predictions.
+                (B, C, output_height, output_width) that contains per-pixel soft predictions.
         """
-        result = paddle.unsqueeze(result[:, :img_size[0], :img_size[1]], axis=0)
+        result = result[:, :, :img_size[0], :img_size[1]]
         result = F.interpolate(
             result,
             size=(output_height, output_width),
             mode="bilinear",
-            align_corners=False)[0]
+            align_corners=False)
         return result
 
     def loss_computation(self, logits_list, losses, data):
@@ -565,7 +557,7 @@ class Transformer(nn.Layer):
         pos_embed = paddle.transpose(
             paddle.flatten(
                 pos_embed, start_axis=2), (2, 0, 1))
-        query_embed = paddle.stack([query_embed for i in range(bs)], axis=1)
+        query_embed = query_embed.unsqueeze(1).expand([-1, bs, -1])
         if mask is not None:
             mask = paddle.flatten(mask, start_axis=1)
 

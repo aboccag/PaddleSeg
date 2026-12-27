@@ -76,10 +76,10 @@ def window_reverse(windows, window_size, H, W):
     Returns:
         x: (B, H, W, C)
     """
-    B = int(windows.shape[0] / (H * W / window_size / window_size))
+    C = windows.shape[-1]
     x = windows.reshape(
-        [B, H // window_size, W // window_size, window_size, window_size, -1])
-    x = x.transpose([0, 1, 3, 2, 4, 5]).reshape([B, H, W, -1])
+        [-1, H // window_size, W // window_size, window_size, window_size, C])
+    x = x.transpose([0, 1, 3, 2, 4, 5]).reshape([-1, H, W, C])
     return x
 
 
@@ -178,7 +178,7 @@ class WindowAttention(nn.Layer):
 
         if mask is not None:
             nW = mask.shape[0]
-            attn = attn.reshape([B_ // nW, nW, self.num_heads, N, N
+            attn = attn.reshape([-1, nW, self.num_heads, N, N
                                  ]) + mask.unsqueeze(1).unsqueeze(0)
             attn = attn.reshape([-1, self.num_heads, N, N])
             attn = self.softmax(attn)
@@ -314,8 +314,7 @@ class SwinTransformerBlock(nn.Layer):
         else:
             x = shifted_x
 
-        if pad_r > 0 or pad_b > 0:
-            x = x[:, :H, :W, :]
+        x = x[:, :H, :W, :]
 
         x = x.reshape([B, H * W, C])
 
@@ -353,11 +352,9 @@ class PatchMerging(nn.Layer):
         x = x.reshape([B, H, W, C])
 
         # padding
-        pad_input = (H % 2 == 1) or (W % 2 == 1)
-        if pad_input:
-            x = x.transpose([0, 3, 1, 2])
-            x = F.pad(x, [0, W % 2, 0, H % 2])
-            x = x.transpose([0, 2, 3, 1])
+        x = x.transpose([0, 3, 1, 2])
+        x = F.pad(x, [0, W % 2, 0, H % 2])
+        x = x.transpose([0, 2, 3, 1])
 
         x0 = x[:, 0::2, 0::2, :]  # B H/2 W/2 C
         x1 = x[:, 1::2, 0::2, :]  # B H/2 W/2 C
@@ -432,6 +429,12 @@ class BasicLayer(nn.Layer):
         else:
             self.downsample = None
 
+    def _shift_region(self, size):
+        """0, 1, 2 for the positions before -window_size, before -shift_size, and after."""
+        pos = paddle.arange(size)
+        return (pos >= size - self.window_size).astype("float32") + \
+            (pos >= size - self.shift_size).astype("float32")
+
     def forward(self, x, H, W):
         """
         Args:
@@ -439,20 +442,13 @@ class BasicLayer(nn.Layer):
             H, W: Spatial resolution of the input feature.
         """
         # calculate attention mask for SW-MSA
-        Hp = int(np.ceil(H / self.window_size)) * self.window_size
-        Wp = int(np.ceil(W / self.window_size)) * self.window_size
-        img_mask = paddle.zeros((1, Hp, Wp, 1))  # 1 Hp Wp 1
-        h_slices = (slice(0, -self.window_size),
-                    slice(-self.window_size, -self.shift_size),
-                    slice(-self.shift_size, None))
-        w_slices = (slice(0, -self.window_size),
-                    slice(-self.window_size, -self.shift_size),
-                    slice(-self.shift_size, None))
-        cnt = 0
-        for h in h_slices:
-            for w in w_slices:
-                img_mask[:, h, w, :] = cnt
-                cnt += 1
+        # H and W are run-time sizes in an exported graph: integer arithmetic only
+        Hp = (H + self.window_size - 1) // self.window_size * self.window_size
+        Wp = (W + self.window_size - 1) // self.window_size * self.window_size
+        # number the 3 x 3 regions cut at -window_size and -shift_size on each axis
+        h_region = self._shift_region(Hp).reshape([1, -1, 1, 1])
+        w_region = self._shift_region(Wp).reshape([1, 1, -1, 1])
+        img_mask = 3 * h_region + w_region  # 1 Hp Wp 1
 
         mask_windows = window_partition(
             img_mask, self.window_size)  # nW, window_size, window_size, 1
@@ -504,10 +500,9 @@ class PatchEmbed(nn.Layer):
         """Forward function."""
         # padding
         _, _, H, W = x.shape
-        if W % self.patch_size[1] != 0:
-            x = F.pad(x, [0, self.patch_size[1] - W % self.patch_size[1], 0, 0])
-        if H % self.patch_size[0] != 0:
-            x = F.pad(x, [0, 0, 0, self.patch_size[0] - H % self.patch_size[0]])
+        pad_r = (self.patch_size[1] - W % self.patch_size[1]) % self.patch_size[1]
+        pad_b = (self.patch_size[0] - H % self.patch_size[0]) % self.patch_size[0]
+        x = F.pad(x, [0, pad_r, 0, pad_b])
 
         x = self.proj(x)  # B C Wh Ww
         if self.norm is not None:
