@@ -141,8 +141,8 @@ class GIHead(nn.Layer):
         B, C, H, W = x.shape
         inp = self.inp
 
-        inp = self.fc1(inp)
-        inp = self.fc2(inp).unsqueeze(axis=0).transpose((0, 2, 1))\
+        inp = self._embed(self.fc1, inp)
+        inp = self._embed(self.fc2, inp).unsqueeze(axis=0).transpose((0, 2, 1))\
                            .expand((B, 256, self.nclass))
 
         out = self.conv5(x)
@@ -150,6 +150,20 @@ class GIHead(nn.Layer):
         out, se_out = self.gloru(out, inp)
         out = self.conv6(out)
         return out, se_out
+
+    @staticmethod
+    def _embed(fc, x):
+        """
+        `fc(x)`, its batch norm written out in an exported graph: `x` comes from
+        parameters only, so Paddle Inference folds these ops at load time, and
+        folding a `batch_norm` op fails there (its unused `reserve_space` output is
+        declared uint8 and holds float32).
+        """
+        linear, bn, relu = fc
+        if bn.training or paddle.in_dynamic_mode():
+            return fc(x)
+        x = (linear(x) - bn._mean) / paddle.sqrt(bn._variance + bn._epsilon)
+        return relu(x * bn.weight + bn.bias)
 
 
 class GlobalReasonUnit(nn.Layer):
