@@ -160,7 +160,14 @@ class SegNet(nn.Layer):
             x, indices=ind2, kernel_size=2, stride=2, output_size=size1)
         x = self.deco4(x)
 
-        x = F.max_unpool2d(x, indices=ind1, kernel_size=2, stride=2)
+        # the default size, given: with a run-time height and width Paddle
+        # computes the default from -1 when it exports
+        x = F.max_unpool2d(
+            x,
+            indices=ind1,
+            kernel_size=2,
+            stride=2,
+            output_size=[size1[2] * 2, size1[3] * 2])
         x = self.deco5(x)
 
         logit_list.append(x)

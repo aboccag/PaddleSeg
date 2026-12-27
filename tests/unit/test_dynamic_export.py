@@ -24,6 +24,7 @@ from paddleseg.models.ginet import GINet
 from paddleseg.models.layers import ms_deformable_attention as msda
 from paddleseg.models.maskformer import MaskFormer
 from paddleseg.models.rtformer import RTFormer
+from paddleseg.models.segnet import SegNet
 
 
 def run_exported(layer, path, inputs, shape):
@@ -94,12 +95,15 @@ def build(name):
         return paddle.nn.Sequential(DCM(3, True, 3, 8), DCM(2, True, 8, 8))
     if name == 'gscnn':
         return gscnn.GSCNN(5, resnet_vd.ResNet50_vd(output_stride=8))
+    if name == 'segnet':
+        return SegNet(5)
     if name == 'ginet':
         return GINet(5, resnet_vd.ResNet50_vd(output_stride=8))
 
 
 @pytest.mark.parametrize('name', [
-    'swin', 'maskformer', 'hrformer', 'rtformer', 'dcm', 'gscnn', 'ginet'
+    'swin', 'maskformer', 'hrformer', 'rtformer', 'dcm', 'gscnn', 'ginet',
+    'segnet'
 ])
 def test_exported_graph_gives_the_dygraph_output(name, tmp_path):
     paddle.seed(0)
