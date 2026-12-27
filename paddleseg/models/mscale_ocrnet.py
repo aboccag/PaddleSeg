@@ -78,9 +78,9 @@ class MscaleOCRNet(nn.Layer):
         if len(scales) < 1:
             raise ValueError("`len(scales)` must be larger than 0.")
 
-        scales_tensor = paddle.to_tensor([scales, scales]).transpose((1, 0))
-
-        for s in scales_tensor:
+        # Python numbers, not a tensor: the comparison below is then settled at
+        # export time and leaves no `if` in the graph.
+        for s in scales:
             x = F.interpolate(x_1x, scale_factor=s, mode='bilinear')
             outs = self._fwd(x)
             pred_out = outs['pred_out']
@@ -91,7 +91,7 @@ class MscaleOCRNet(nn.Layer):
                 is_init = True
                 pred = pred_out
                 aux = aux_out
-            elif s[0] >= 1.0:
+            elif s >= 1.0:
                 pred = F.interpolate(pred,
                                      size=pred_out.shape[2:4],
                                      mode='bilinear')
