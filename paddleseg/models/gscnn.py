@@ -74,6 +74,9 @@ class GSCNN(nn.Layer):
                           align_corners=self.align_corners)
             for logit in logit_list
         ]
+        if not self.training:
+            return [seg_logit]
+        # one entry per loss of the config
         return [seg_logit, (seg_logit, edge_logit), edge_logit, seg_logit]
 
     def init_weight(self):
@@ -121,21 +124,28 @@ def canny_edges(im, low, high):
     vertical = (norm > n[:, :, :-2, 1:-1]) & (norm >= n[:, :, 2:, 1:-1])
     diagonal = (norm > n[:, :, :-2, :-2]) & (norm > n[:, :, 2:, 2:])
     anti_diagonal = (norm > n[:, :, :-2, 2:]) & (norm > n[:, :, 2:, :-2])
-    is_max = paddle.where(
-        ay < tg22, horizontal,
-        paddle.where(ay > tg67, vertical,
-                     paddle.where(dx * dy < 0, anti_diagonal, diagonal)))
+    # not paddle.where: ONNX Runtime has no Where on booleans
+    flat, steep, falling = ay < tg22, ay > tg67, dx * dy < 0
+    oblique = (falling & anti_diagonal) | (~falling & diagonal)
+    is_max = (flat & horizontal) | (~flat & steep & vertical) | (
+        ~flat & ~steep & oblique)
 
     # hysteresis: the candidates 8-connected to a strong edge
     candidates = (is_max & (norm > low)).astype('float32')
     edges = candidates * (norm > high).astype('float32')
 
-    def grow(edges, growing):
+    def grow(edges, added):
         grown = F.max_pool2d(edges, 3, stride=1, padding=1) * candidates
-        return grown, (grown - edges).sum() > 0
+        return grown, count(grown - edges)
 
-    edges, _ = paddle.static.nn.while_loop(lambda edges, growing: growing, grow,
-                                           [edges, edges.sum() > 0])
+    def count(x):
+        return x.flatten().sum(0, keepdim=True)
+
+    # `added` is a count and not the condition itself: Paddle2ONNX gives a loop
+    # variable that is also the condition a duplicate name. It has shape [1]:
+    # Paddle2ONNX makes a 0-D sum 1-D, which ONNX refuses in a loop.
+    edges, _ = paddle.static.nn.while_loop(lambda edges, added: added > 0, grow,
+                                           [edges, count(edges)])
     return edges
 
 

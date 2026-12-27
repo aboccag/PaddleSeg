@@ -16,6 +16,7 @@ import pytest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'tools/model')]
 
+from paddleseg.deploy.export import WrappedModel
 from paddleseg.models import gscnn, layers
 from paddleseg.models.backbones import hrformer, resnet_vd, swin_transformer
 from paddleseg.models.dmnet import DCM
@@ -59,7 +60,9 @@ class First(paddle.nn.Layer):
 
     def __init__(self, model):
         super().__init__()
-        self.model = model
+        # what tools/export.py exports
+        whole = isinstance(model, (MaskFormer, RTFormer, gscnn.GSCNN, GINet))
+        self.model = WrappedModel(model, 'softmax') if whole else model
 
     def forward(self, x):
         out = self.model(x)
@@ -163,6 +166,51 @@ def test_canny_edges_are_those_of_cv2():
         x = paddle.to_tensor(im.transpose(2, 0, 1)[None].astype('int32'))
         np.testing.assert_array_equal(
             gscnn.canny_edges(x, 10, 100).numpy()[0, 0] * 255, cv2.Canny(im, 10, 100))
+
+
+class Canny(paddle.nn.Layer):
+    def forward(self, x):
+        return gscnn.canny_edges(x.astype('int32'), 10, 100)
+
+
+class DeformAttn(paddle.nn.Layer):
+    """MSDeformAttn on one level, as ViT-Adapter's injectors use it."""
+
+    def __init__(self):
+        super().__init__()
+        self.attn = msda.MSDeformAttn(16, n_levels=1, n_heads=2, n_points=2)
+        self.attn.sampling_offsets.bias.set_value(
+            paddle.linspace(-2, 2, self.attn.sampling_offsets.bias.shape[0]))
+
+    def forward(self, x):
+        query = x.flatten(2).transpose([0, 2, 1])
+        points = paddle.full([1, 48, 1, 2], .4)
+        return self.attn(query, points, query,
+                         paddle.to_tensor([[6, 8]]), paddle.to_tensor([0]))
+
+
+@pytest.mark.parametrize('layer, shape, spec', [
+    (Canny, (1, 3, 90, 120), [None, 3, None, None]),
+    (DeformAttn, (1, 16, 6, 8), [1, 16, 6, 8]),
+])
+def test_onnx_runtime_gives_the_dygraph_output(layer, shape, spec, tmp_path):
+    paddle2onnx = pytest.importorskip('paddle2onnx')
+    ort = pytest.importorskip('onnxruntime')
+    x = np.random.RandomState(0).rand(*shape).astype('float32') * 255
+    net = layer()
+    net.eval()
+    with paddle.no_grad():
+        expected = net(paddle.to_tensor(x)).numpy()
+    path = str(tmp_path / 'm')
+    paddle.jit.save(net, path, [paddle.static.InputSpec(spec, 'float32', 'x')])
+    paddle2onnx.export(
+        path + '.json', path + '.pdiparams', path + '.onnx', opset_version=17)
+    session = ort.InferenceSession(
+        path + '.onnx', providers=['CPUExecutionProvider'])
+    out, = session.run(None, {'x': x})
+    assert expected.std() > 0
+    np.testing.assert_allclose(
+        out, expected, rtol=0, atol=1e-5 * max(1., np.abs(expected).max()))
 
 
 def naive_ms_deform_attn(value, shapes, starts, locations, weights):
