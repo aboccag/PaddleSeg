@@ -81,6 +81,64 @@ class GSCNN(nn.Layer):
             utils.load_entire_model(self, self.pretrained)
 
 
+def canny_edges(im, low, high):
+    """
+    cv2.Canny(im, low, high), with its default 3x3 Sobel aperture and L1
+    gradient norm, in Paddle operators and integer arithmetic: the same edges,
+    pixel for pixel.
+
+    Args:
+        im (Tensor): (N, C, H, W), int32 values in [0, 255].
+        low (int): The first threshold of the hysteresis procedure.
+        high (int): The second one.
+
+    Returns:
+        Tensor: (N, 1, H, W), float32, 1. on the edges and 0. elsewhere.
+    """
+    # Sobel gradients of each channel, the border replicated
+    p = F.pad(im.astype('float32'), [1, 1, 1, 1], mode='replicate')
+    top, mid, bottom = p[:, :, :-2], p[:, :, 1:-1], p[:, :, 2:]
+    rows = top + 2 * mid + bottom
+    dx = rows[:, :, :, 2:] - rows[:, :, :, :-2]
+    diff = bottom - top
+    dy = diff[:, :, :, :-2] + 2 * diff[:, :, :, 1:-1] + diff[:, :, :, 2:]
+
+    # keep, at each pixel, the first channel with the largest norm
+    norm = dx.abs() + dy.abs()
+    channel = paddle.argmax(norm, axis=1, keepdim=True)
+    dx = paddle.take_along_axis(dx, channel, axis=1, broadcast=False)
+    dy = paddle.take_along_axis(dy, channel, axis=1, broadcast=False)
+    norm = paddle.max(norm, axis=1, keepdim=True)
+
+    # non-maximum suppression along the gradient, in cv2's fixed point:
+    # tan(22.5) = 13573 / 2**15 and tan(67.5) = tan(22.5) + 2
+    n = F.pad(norm, [1, 1, 1, 1], mode='constant', value=0.)
+    ax = dx.abs().astype('int32')
+    ay = dy.abs().astype('int32') * 32768
+    tg22 = ax * 13573
+    tg67 = tg22 + ax * 65536
+    horizontal = (norm > n[:, :, 1:-1, :-2]) & (norm >= n[:, :, 1:-1, 2:])
+    vertical = (norm > n[:, :, :-2, 1:-1]) & (norm >= n[:, :, 2:, 1:-1])
+    diagonal = (norm > n[:, :, :-2, :-2]) & (norm > n[:, :, 2:, 2:])
+    anti_diagonal = (norm > n[:, :, :-2, 2:]) & (norm > n[:, :, 2:, :-2])
+    is_max = paddle.where(
+        ay < tg22, horizontal,
+        paddle.where(ay > tg67, vertical,
+                     paddle.where(dx * dy < 0, anti_diagonal, diagonal)))
+
+    # hysteresis: the candidates 8-connected to a strong edge
+    candidates = (is_max & (norm > low)).astype('float32')
+    edges = candidates * (norm > high).astype('float32')
+
+    def grow(edges, growing):
+        grown = F.max_pool2d(edges, 3, stride=1, padding=1) * candidates
+        return grown, (grown - edges).sum() > 0
+
+    edges, _ = paddle.static.nn.while_loop(lambda edges, growing: growing, grow,
+                                           [edges, edges.sum() > 0])
+    return edges
+
+
 class GSCNNHead(nn.Layer):
     """
     The GSCNNHead implementation based on PaddlePaddle.
@@ -165,13 +223,19 @@ class GSCNNHead(nn.Layer):
                            align_corners=self.align_corners)
 
         # Get image gradient
-        im_arr = x.numpy().transpose((0, 2, 3, 1))
-        im_arr = ((im_arr * 0.5 + 0.5) * 255).astype(np.uint8)
-        canny = np.zeros((input_shape[0], 1, input_shape[2], input_shape[3]))
-        for i in range(input_shape[0]):
-            canny[i] = cv2.Canny(im_arr[i], 10, 100)
-        canny = canny / 255
-        canny = paddle.to_tensor(canny).astype('float32')
+        if paddle.in_dynamic_mode():
+            im_arr = x.numpy().transpose((0, 2, 3, 1))
+            im_arr = ((im_arr * 0.5 + 0.5) * 255).astype(np.uint8)
+            canny = np.zeros(
+                (input_shape[0], 1, input_shape[2], input_shape[3]))
+            for i in range(input_shape[0]):
+                canny[i] = cv2.Canny(im_arr[i], 10, 100)
+            canny = canny / 255
+            canny = paddle.to_tensor(canny).astype('float32')
+        else:
+            # cv2 cannot be part of an exported graph
+            im = ((x * 0.5 + 0.5) * 255).astype('int32')
+            canny = canny_edges(im, 10, 100)
         canny.stop_gradient = True
 
         cs = self.res1(m1f)
