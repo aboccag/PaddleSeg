@@ -181,8 +181,10 @@ class MSDeformAttn(nn.Layer):
             reshape([N, Len_q, self.n_heads, self.n_levels, self.n_points])
 
         if reference_points.shape[-1] == 2:
-            offset_normalizer = paddle.stack(
-                [input_spatial_shapes[..., 1], input_spatial_shapes[..., 0]],
+            # (w, h) per level. Not a stack of two slices: Paddle2ONNX drops a
+            # dimension when it stacks tensors of shape [1] (one level).
+            offset_normalizer = paddle.concat(
+                [input_spatial_shapes[..., 1:], input_spatial_shapes[..., :1]],
                 -1).astype('float32')
             sampling_locations = reference_points[:, :, None, :, None, :] \
                                  + sampling_offsets / offset_normalizer[None, None, None, :, None, :]
