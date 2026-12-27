@@ -244,7 +244,9 @@ class GSCNNHead(nn.Layer):
             canny = paddle.to_tensor(canny).astype('float32')
         else:
             # cv2 cannot be part of an exported graph
-            im = ((x * 0.5 + 0.5) * 255).astype('int32')
+            # modulo 256, as astype(np.uint8) above: an image that is not
+            # normalised with 0.5 / 0.5 leaves [0, 255]
+            im = ((x * 0.5 + 0.5) * 255).astype('int32') % 256
             canny = canny_edges(im, 10, 100)
         canny.stop_gradient = True
 

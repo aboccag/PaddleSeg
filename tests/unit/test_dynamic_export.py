@@ -126,6 +126,58 @@ def test_exported_graph_gives_the_dygraph_output(name, tmp_path):
             out, exp, rtol=0, atol=2e-5 * max(1., np.abs(exp).max()))
 
 
+class CannyInput(paddle.nn.Layer):
+    """The edges that GSCNN's head receives."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+        self.model.head.cw.register_forward_pre_hook(self.keep)
+
+    def keep(self, layer, inputs):
+        self.edges = inputs[0][:, 1:]
+
+    def forward(self, x):
+        self.model(x)
+        return self.edges
+
+
+def test_exported_gscnn_wraps_the_image_as_dygraph_does(tmp_path):
+    rng = np.random.RandomState(0)
+    image = cv2.GaussianBlur(
+        rng.randint(0, 256, (96, 128, 3)).astype('uint8'), (0, 0), 2)
+    image = cv2.normalize(image, None, 0, 255, cv2.NORM_MINMAX) / 255.
+    mean, std = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+    x = ((image - mean) / std).astype('float32').transpose(2, 0, 1)[None]
+    assert x.min() < -1 and x.max() > 1
+    extreme = x.copy()
+    extreme[0, :, 40:44, 40:44] = np.float32([np.nan, np.inf, -np.inf, 1e30])
+    extreme[0, :, 60:64, 60:64] = np.float32([-3e3, 3e3, -8.7, 8.7])
+
+    paddle.seed(0)
+    net = build('gscnn')
+    net.eval()
+    with paddle.no_grad():
+        edges = [CannyInput(net)(paddle.to_tensor(v)).numpy()
+                 for v in (x, extreme)]
+        logit = net(paddle.to_tensor(x))[0].numpy()
+    assert edges[0].any() and not edges[0].all()
+
+    def fresh():
+        copy = build('gscnn')
+        copy.set_state_dict(net.state_dict())
+        return copy
+
+    spec = [None, 3, None, None]
+    for out, exp in zip(
+            run_exported(CannyInput(fresh()), tmp_path, [x, extreme], spec),
+            edges):
+        np.testing.assert_array_equal(out, exp)
+    out, = run_exported(First(fresh()), tmp_path, [x], spec)
+    exp = paddle.nn.functional.softmax(paddle.to_tensor(logit), axis=1).numpy()
+    np.testing.assert_allclose(out, exp, rtol=0, atol=2e-5)
+
+
 @pytest.mark.parametrize('mode', ['avg', 'max'])
 @pytest.mark.parametrize('bins', [1, 3, 5, 12])
 def test_adaptive_pool(mode, bins, tmp_path):
