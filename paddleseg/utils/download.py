@@ -67,7 +67,8 @@ def _download_file(url, savepath, print_progress):
 def _uncompress_file_zip(filepath, extrapath):
     files = zipfile.ZipFile(filepath, 'r')
     filelist = files.namelist()
-    rootpath = filelist[0]
+    # The first entry can be a file (`dir/model.pdparams`) when the archive does not list its folder.
+    rootpath = os.path.normpath(filelist[0]).split(os.sep)[0]
     total_num = len(filelist)
     for index, file in enumerate(filelist):
         files.extract(file, extrapath)
@@ -80,7 +81,8 @@ def _uncompress_file_tar(filepath, extrapath, mode="r:gz"):
     files = tarfile.open(filepath, mode)
     filelist = files.getnames()
     total_num = len(filelist)
-    rootpath = filelist[0]
+    # The first entry can be a file (`dir/model.pdparams`) when the archive does not list its folder.
+    rootpath = os.path.normpath(filelist[0]).split(os.sep)[0]
     for index, file in enumerate(filelist):
         files.extract(file, extrapath)
         yield total_num, index, rootpath

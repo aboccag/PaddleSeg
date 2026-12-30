@@ -218,6 +218,9 @@ class VisionTransformer(nn.Layer):
         utils.load_pretrained_model(self, self.pretrained)
 
         # load and resize pos_embed
+        if not self.pretrained:
+            return
+
         model_path = self.pretrained
         if not os.path.exists(model_path):
             model_path = utils.download_pretrained_model(model_path)
